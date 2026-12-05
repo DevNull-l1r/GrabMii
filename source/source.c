@@ -18,6 +18,7 @@
 #include "grabmii.h"
 
 bool backupRflDb = true;
+const char *textColor = WHITE_TEXT;
 
 static void *xfb = NULL;
 static GXRModeObj *rmode = NULL;
@@ -35,11 +36,17 @@ void init_video() {
     if (rmode->viTVMode & VI_NON_INTERLACE) VIDEO_WaitVSync();
 }
 
+static u32 lastGc = 0;
+static u32 gcPrevHeld = 0;
+
 u32 readButtons() {
     WPAD_ScanPads();
     PAD_ScanPads();
     u32 wii = WPAD_ButtonsDown(0);
-    u32 gc = PAD_ButtonsDown(0);
+    u32 gcHeld = PAD_ButtonsHeld(0);
+    u32 gc = gcHeld & ~gcPrevHeld;
+    gcPrevHeld = gcHeld;
+    lastGc = gc;
     u32 out = wii & 0xFFFF;
     if (wii & WPAD_CLASSIC_BUTTON_UP) out |= WPAD_BUTTON_UP;
     if (wii & WPAD_CLASSIC_BUTTON_DOWN) out |= WPAD_BUTTON_DOWN;
@@ -60,6 +67,28 @@ u32 readButtons() {
     if (gc & PAD_BUTTON_X) out |= WPAD_BUTTON_1;
     if (gc & PAD_BUTTON_Y) out |= WPAD_BUTTON_2;
     return out;
+}
+
+u32 readGcButtons() {
+    return lastGc;
+}
+
+static void showGetOut() {
+    printf(CLS);
+    printf("Did you really think something different would happen\n");
+    printf("by spamming 'A'? Nah, the door is right there ↓ .\n\n");
+    printf("Press HOME to go back to the Homebrew Channel\n");
+    sleep(2);
+    readButtons();
+    while (1) {
+        if (readButtons()) break;
+        VIDEO_WaitVSync();
+    }
+    ISFS_Deinitialize();
+    VIDEO_SetBlack(true);
+    VIDEO_Flush();
+    VIDEO_WaitVSync();
+    exit(0);
 }
 
 static void waitForA() {
@@ -271,6 +300,8 @@ static const char *nandErrorText(s32 code) {
         case -3: return "Write failed, Mii Channel data may be damaged";
         case -4: return "RFL_DB.dat checksum doesn't match, nothing was changed";
         case -5: return "Couldn't write the RFL_DB.dat backup, nothing was changed";
+        case -6: return "Couldn't find an RFL_DB backup in the backup folder";
+        case -7: return "RFL_DB.dat is the wrong size, nothing was changed";
         default: return "Couldn't open RFL_DB.dat";
     }
 }
@@ -287,8 +318,10 @@ static void showFailed(const char *verb) {
 static bool writeDbBackup(const u8 *dbBuffer, const char *backupDir) {
     mkdir(backupDir, 0777);
     char path[128];
+    char name[32];
     for (int n = 1; n <= 99; n++) {
-        snprintf(path, sizeof(path), "%s/RFL_DB_%02d.bak", backupDir, n);
+        snprintf(name, sizeof(name), "RFL_DB_%02d.dat", n);
+        snprintf(path, sizeof(path), "%s/%s", backupDir, name);
         FILE *probe = fopen(path, "rb");
         if (!probe) break;
         fclose(probe);
@@ -297,7 +330,7 @@ static bool writeDbBackup(const u8 *dbBuffer, const char *backupDir) {
     if (!bak) return false;
     bool ok = fwrite(dbBuffer, 1, DB_TOTAL_SIZE, bak) == DB_TOTAL_SIZE;
     fclose(bak);
-    if (ok) printf("\nBacked up RFL_DB.dat to %s\n", path);
+    if (ok) printf("\nWii haz success! Backed up %s\n", name);
     return ok;
 }
 
@@ -647,105 +680,99 @@ void showNandReadError(s32 code) {
     }
 }
 
-s32 delete_from_nand(MiiItem *items, int count, const char *backupDir) {
-    s32 fd = ISFS_Open(MII_DB_PATH, ISFS_OPEN_READ | ISFS_OPEN_WRITE);
+static s32 dump_db_to_storage(const char *backupDir) {
+    s32 fd = ISFS_Open(MII_DB_PATH, ISFS_OPEN_READ);
     if (fd < 0) return fd;
-    u8 *dbBuffer = (u8 *)memalign(32, DB_TOTAL_SIZE);
-    if (!dbBuffer) {
+    u8 *buffer = (u8 *)memalign(32, DB_TOTAL_SIZE);
+    if (!buffer) {
         ISFS_Close(fd);
         return -1;
     }
-    if (ISFS_Read(fd, dbBuffer, DB_TOTAL_SIZE) != DB_TOTAL_SIZE) {
-        free(dbBuffer);
+    if (ISFS_Read(fd, buffer, DB_TOTAL_SIZE) != DB_TOTAL_SIZE) {
+        free(buffer);
         ISFS_Close(fd);
         return -2;
     }
-    u16 storedCrc = ((u16)dbBuffer[DB_TOTAL_SIZE - 2] << 8) | dbBuffer[DB_TOTAL_SIZE - 1];
-    if (calculate_crc16(dbBuffer, DB_TOTAL_SIZE - 2) != storedCrc) {
-        free(dbBuffer);
-        ISFS_Close(fd);
+    ISFS_Close(fd);
+    bool ok = writeDbBackup(buffer, backupDir);
+    free(buffer);
+    return ok ? 1 : -5;
+}
+
+static s32 import_db_from_storage(const char *backupDir, const char *fileName) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", backupDir, fileName);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -6;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size != DB_TOTAL_SIZE) {
+        fclose(f);
+        return -7;
+    }
+    u8 *buffer = (u8 *)memalign(32, DB_TOTAL_SIZE);
+    if (!buffer) {
+        fclose(f);
+        return -1;
+    }
+    if (fread(buffer, 1, DB_TOTAL_SIZE, f) != DB_TOTAL_SIZE) {
+        free(buffer);
+        fclose(f);
+        return -2;
+    }
+    fclose(f);
+    u16 storedCrc = ((u16)buffer[DB_TOTAL_SIZE - 2] << 8) | buffer[DB_TOTAL_SIZE - 1];
+    if (calculate_crc16(buffer, DB_TOTAL_SIZE - 2) != storedCrc) {
+        free(buffer);
         return -4;
     }
-
-    int deleted = 0;
-    bool backedUp = false;
-    for (int i = 0; i < count; i++) {
-        if (!items[i].selected) continue;
-        if (items[i].slotIndex < 0 || items[i].slotIndex >= MAX_MIIS) continue;
-        if (backupRflDb && !backedUp) {
-            if (!writeDbBackup(dbBuffer, backupDir)) {
-                free(dbBuffer);
-                ISFS_Close(fd);
-                return -5;
-            }
-            backedUp = true;
-        }
-        memset(dbBuffer + DB_HEADER_SIZE + (items[i].slotIndex * MII_SIZE), 0, MII_SIZE);
-        deleted++;
+    s32 fd = ISFS_Open(MII_DB_PATH, ISFS_OPEN_READ | ISFS_OPEN_WRITE);
+    if (fd < 0) {
+        free(buffer);
+        return fd;
     }
-    if (deleted > 0) {
-        u16 newCrc = calculate_crc16(dbBuffer, DB_TOTAL_SIZE - 2);
-        dbBuffer[DB_TOTAL_SIZE - 2] = (newCrc >> 8) & 0xFF;
-        dbBuffer[DB_TOTAL_SIZE - 1] = newCrc & 0xFF;
-
-        ISFS_Seek(fd, 0, SEEK_SET);
-        s32 bytesWritten = ISFS_Write(fd, dbBuffer, DB_TOTAL_SIZE);
-        free(dbBuffer);
-        ISFS_Close(fd);
-        return (bytesWritten == DB_TOTAL_SIZE) ? deleted : -3;
-    }
-    free(dbBuffer);
+    s32 bytesWritten = ISFS_Write(fd, buffer, DB_TOTAL_SIZE);
+    free(buffer);
     ISFS_Close(fd);
-    return 0;
+    return (bytesWritten == DB_TOTAL_SIZE) ? 1 : -3;
 }
 
-bool confirmDelete(int selectedCount) {
-    printf(CLS);
-    printf("==========================================\n");
-    printf(" Delete %d Mii(s) from the NAND?\n", selectedCount);
-    printf("==========================================\n");
-    if (backupRflDb) {
-        printf(" A backup of RFL_DB.dat is saved first.\n\n");
-    } else {
-        printf(" This can't be undone.\n\n");
-    }
-    printf(" [A]: Delete | [B]: Back\n");
-    while (1) {
-        u32 pressed = readButtons();
-        if (pressed & WPAD_BUTTON_A) return true;
-        if (pressed & WPAD_BUTTON_B) return false;
-        VIDEO_WaitVSync();
-    }
-}
-
-void runDeleteMenu(const char *backupDir, const char *device) {
-    MiiItem items[MAX_MIIS];
-    int count = loadNandMiis(items, NULL);
-    if (count < 0) {
-        showNandReadError(count);
-        return;
-    }
-    for (int i = 0; i < count; i++) {
-        char label[48];
-        snprintf(label, sizeof(label), "[%02d] %s", items[i].slotIndex, items[i].nickname);
-        copyName(items[i].nickname, sizeof(items[i].nickname), label);
-    }
-    if (count == 0) {
-        printf(CLS);
-        printf("No Miis found in the NAND.\nPress B to return.");
-        while (1) {
-            if (readButtons() & WPAD_BUTTON_B) break;
-            VIDEO_WaitVSync();
+static int pickDbFile(const char *backupDir, char *outName, size_t outSize) {
+    char names[MAX_MIIS][64];
+    int count = 0;
+    DIR *dir = opendir(backupDir);
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL && count < MAX_MIIS) {
+            const char *ext = strrchr(entry->d_name, '.');
+            if (strncasecmp(entry->d_name, "RFL_DB", 6) == 0 && ext && strcasecmp(ext, ".dat") == 0) {
+                copyName(names[count], sizeof(names[count]), entry->d_name);
+                count++;
+            }
         }
-        return;
+        closedir(dir);
     }
+    if (count == 0) return -6;
     int cursor = 0;
-
     while (1) {
-        renderChecklist(items, count, cursor, "Delete Miis from NAND ([slot] name)", device, false);
+        printf(CLS);
+        printf("==========================================\n");
+        printf(" Choose an RFL_DB.dat to import\n");
+        printf(" %d/%d\n", cursor + 1, count);
+        printf("==========================================\n");
+        printf(" [Up/Down]: Navigate | [A]: Choose | [B]: Back\n");
+        printf("------------------------------------------\n");
+        int windowSize = 10;
+        int start = cursor - (windowSize / 2);
+        if (start < 0) start = 0;
+        if (start + windowSize > count) start = count - windowSize;
+        if (start < 0) start = 0;
+        for (int i = start; i < start + windowSize && i < count; i++) {
+            printf(" %s %s\n", (i == cursor) ? "->" : "  ", names[i]);
+        }
         while (1) {
             u32 pressed = readButtons();
-
             if (pressed & WPAD_BUTTON_UP) {
                 if (cursor > 0) cursor--;
                 break;
@@ -755,32 +782,100 @@ void runDeleteMenu(const char *backupDir, const char *device) {
                 break;
             }
             if (pressed & WPAD_BUTTON_A) {
-                items[cursor].selected = !items[cursor].selected;
+                copyName(outName, outSize, names[cursor]);
+                return 1;
+            }
+            if (pressed & WPAD_BUTTON_B) return 0;
+            VIDEO_WaitVSync();
+        }
+    }
+}
+
+static bool confirmImport(const char *fileName) {
+    printf(CLS);
+    printf("==========================================\n");
+    printf(" Import %s to the NAND?\n", fileName);
+    printf("==========================================\n");
+    printf(" Every Mii currently in the NAND will be\n");
+    printf(" replaced by the ones in the backup.\n");
+    printf(" Dump first if you want to keep them.\n\n");
+    printf(" [A]: Import | [B]: Back\n");
+    while (1) {
+        u32 pressed = readButtons();
+        if (pressed & WPAD_BUTTON_A) return true;
+        if (pressed & WPAD_BUTTON_B) return false;
+        VIDEO_WaitVSync();
+    }
+}
+
+void runDbMenu(const char *backupDir, const char *device) {
+    int sel = 0;
+    u64 msgUntil = 0;
+    u64 failTimes[10];
+    int failCount = 0;
+    while (1) {
+        printf(CLS);
+        printf("==========================================\n");
+        printf(" RFL_DB.dat (Mii Database)\n");
+        printf(" Target Device: [ %s ]\n", device);
+        printf("==========================================\n");
+        printf(" [Up/Down]: Choose | [A]: Confirm | [B]: Back\n");
+        printf("------------------------------------------\n");
+        printf(" %s Dump RFL_DB.dat from NAND to %s\n", (sel == 0) ? "[X]" : "[ ]", device);
+        printf(" %s Import RFL_DB.dat from %s to NAND\n", (sel == 1) ? "[X]" : "[ ]", device);
+        if (msgUntil != 0) {
+            printf("\nCouldn't find a RFL_DB.dat backup in %s\n", backupDir);
+        }
+        while (1) {
+            u32 pressed = readButtons();
+            if (msgUntil != 0 && (u64)ticks_to_millisecs(gettime()) >= msgUntil) {
+                msgUntil = 0;
                 break;
             }
-            if (pressed & WPAD_BUTTON_1) {
-                toggleAll(items, count);
+            if (pressed & WPAD_BUTTON_UP) {
+                sel = 0;
                 break;
             }
-            if (pressed & WPAD_BUTTON_B) {
-                return;
+            if (pressed & WPAD_BUTTON_DOWN) {
+                sel = 1;
+                break;
             }
-            if (pressed & WPAD_BUTTON_PLUS) {
-                int selectedCount = 0;
-                for (int i = 0; i < count; i++) {
-                    if (items[i].selected) selectedCount++;
-                }
-                if (selectedCount == 0) break;
-                if (!confirmDelete(selectedCount)) break;
-                printf("\nWorking on it...\n");
-                s32 res = delete_from_nand(items, count, backupDir);
-                if (res > 0) {
-                    printf("\nWii haz success! Deleted %d Mii(s) from NAND.\n", res);
-                } else if (res == 0) {
-                    showFailed("deleted");
+            if (pressed & WPAD_BUTTON_B) return;
+            if (pressed & WPAD_BUTTON_A) {
+                if (sel == 0) {
+                    printf("\nWorking on it...\n");
+                    s32 res = dump_db_to_storage(backupDir);
+                    if (res <= 0) {
+                        printf("\nError dumping RFL_DB.dat (%d): %s\n", (int)res, nandErrorText(res));
+                    }
+                    waitForA();
                     return;
+                }
+                char fileName[64];
+                int picked = pickDbFile(backupDir, fileName, sizeof(fileName));
+                if (picked == -6) {
+                    u64 now = (u64)ticks_to_millisecs(gettime());
+                    msgUntil = now + 5000;
+                    if (failCount == 10) {
+                        memmove(failTimes, failTimes + 1, 9 * sizeof(u64));
+                        failCount = 9;
+                    }
+                    failTimes[failCount++] = now;
+                    if (failCount == 10 && now - failTimes[0] <= 10000) showGetOut();
+                    break;
+                }
+                if (picked == 0) break;
+                if (!showNandWarning() || !confirmImport(fileName)) {
+                    printf("\nCancelled.\n");
+                    sleep(1);
+                    return;
+                }
+                printf("\nWorking on it...\n");
+                s32 res = import_db_from_storage(backupDir, fileName);
+                if (res > 0) {
+                    printf("\nWii haz success! Imported %s to NAND.\n", fileName);
                 } else {
-                    printf("\nError deleting from NAND (%d): %s\n", res, nandErrorText(res));
+                    printf("\nError importing RFL_DB.dat (%d): %s\n", (int)res, nandErrorText(res));
                 }
                 waitForA();
                 return;
@@ -835,8 +930,8 @@ bool askInstallConverted() {
     while (1) {
         printf(CLS);
         printf("==========================================\n");
-        printf(" Wii haz success! Would you like to install\n");
-        printf(" the converted Mii(s) to the nand?\n");
+        printf(" Would you like to install the\n");
+        printf(" converted Mii(s) to the nand?\n");
         printf("==========================================\n");
         printf(" [Up/Down]: Choose | [A]: Confirm\n");
         printf("------------------------------------------\n");
@@ -853,6 +948,40 @@ bool askInstallConverted() {
                 break;
             }
             if (pressed & WPAD_BUTTON_A) return sel == 0;
+            if (pressed & WPAD_BUTTON_B) return false;
+            VIDEO_WaitVSync();
+        }
+    }
+}
+
+bool askBackupRflDb() {
+    int sel = 0;
+    while (1) {
+        printf(CLS);
+        printf("==========================================\n");
+        printf(" Would you like to backup RFL_DB.dat?\n");
+        printf("==========================================\n");
+        printf(" [Up/Down]: Choose | [A]: Confirm | [B]: Cancel\n");
+        printf("------------------------------------------\n");
+        if (sel == 0) {
+            printf(" \x1b[38;5;46m[Yes]%s\n   No\n", textColor);
+        } else {
+            printf("   Yes\n \x1b[38;5;196m[No]%s\n", textColor);
+        }
+        while (1) {
+            u32 pressed = readButtons();
+            if (pressed & WPAD_BUTTON_UP) {
+                sel = 0;
+                break;
+            }
+            if (pressed & WPAD_BUTTON_DOWN) {
+                sel = 1;
+                break;
+            }
+            if (pressed & WPAD_BUTTON_A) {
+                backupRflDb = (sel == 0);
+                return true;
+            }
             if (pressed & WPAD_BUTTON_B) return false;
             VIDEO_WaitVSync();
         }
@@ -922,7 +1051,7 @@ void runConvertMenu(const char *directory, const char *device) {
                 if (converted > 0 && askInstallConverted()) {
                     printf("\nWii haz success! Converted %d Mii(s) to %s\n", converted, directory);
                     sleep(2);
-                    if (showNandWarning()) {
+                    if (showNandWarning() && askBackupRflDb()) {
                         MiiItem installItems[MAX_MIIS];
                         int installCount = loadFilesystemMiis(directory, installItems);
                         runChecklistMenu(installItems, installCount, true, directory, device);
