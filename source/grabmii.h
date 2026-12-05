@@ -2,7 +2,7 @@
 
 #ifndef GRABMII_H
 #define GRABMII_H
-#define GRABMII_VERSION "2.0"
+#define GRABMII_VERSION "2.1"
 #define MII_DB_PATH "/shared2/menu/FaceLib/RFL_DB.dat"
 #define MII_SIZE 74
 #define MAX_MIIS 100
@@ -23,13 +23,16 @@ typedef struct {
 #define CLS "\x1b[2J"
 #define THE_BG "\x1b[48;5;235m"
 #define WHITE_TEXT "\x1b[38;5;255m"
+#define BLUE_TEXT "\x1b[38;5;39m"
 
 extern bool backupRflDb;
+extern const char *textColor;
 
 bool convertFflStoreData(const u8 raw[96], u8 wiiOut[MII_SIZE]);
 void generateWiiMiiID(const u8 *seed, int len, u8 out[4]);
 u16 calculate_crc16(const u8 *buf, u32 len);
 u32 readButtons();
+u32 readGcButtons();
 void init_video();
 bool isDeviceReady(const char *devicePath);
 bool showNandWarning();
@@ -39,6 +42,7 @@ int loadFilesystemMiis(const char *directory, MiiItem *items);
 int loadNandMiis(MiiItem *items, u8 *dbBufferOut);
 void runChecklistMenu(MiiItem *items, int count, bool isInstalling, const char *backupDir, const char *device);
 void runConvertMenu(const char *directory, const char *device);
-void runDeleteMenu(const char *backupDir, const char *device);
+bool askBackupRflDb();
+void runDbMenu(const char *backupDir, const char *device);
 
 #endif
