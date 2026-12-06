@@ -30,4 +30,4 @@ The app is very straightforward to use, and fairly easy to troubleshoot as well 
 
 I first started this app back in January 2026, and only thing I knew was a little bit of Python. This app was a challenge to myself to learn how to code while writing a full app at the same time. I think I succeeded. Hell, it's even on Open Shop Channel.
 > ### AI Disclaimer
-> Absolutely no AI/LMMS was used in any part of this app. I fully disapprove of using AI in ANY of my projects/apps, and I am sticking with that.
+> Absolutely no AI or LLMs was used in any part of this app. I fully disapprove of using AI in ANY of my projects/apps, and I am sticking with that.
